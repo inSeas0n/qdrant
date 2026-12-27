@@ -4,13 +4,13 @@
 //! Runs [`bm25::Bm25`] over this crate's text-preprocessing pipeline, so stopwords, stemming and
 //! language defaults behave the same as in the full-text index.
 
-use std::borrow::Cow;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use bm25::SparseEmbedding;
 use ordered_float::NotNan;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use sparse::common::sparse_vector::SparseVector;
 
 use super::stop_words::StopwordsFilter;
@@ -183,17 +183,18 @@ impl Bm25Embedder {
 
     /// Unit-weighted query embedding.
     pub fn embed_query(&self, text: &str) -> SparseVector {
-        let mut tokens: Vec<Cow<'_, str>> = Vec::new();
+        let mut ids: SmallVec<[u32; 64]> = SmallVec::new();
         self.tokenizer
-            .tokenize_ranking_query(text, |t| tokens.push(t));
-        to_sparse_vector(self.bm25.embed_query(&tokens))
+            .tokenize_ranking_query(text, |t| ids.push(bm25::token_id(&t)));
+        to_sparse_vector(self.bm25.embed_query_ids(&mut ids))
     }
 
     /// TF/length-weighted document embedding.
     pub fn embed_document(&self, text: &str) -> SparseVector {
-        let mut tokens: Vec<Cow<'_, str>> = Vec::new();
-        self.tokenizer.tokenize_doc(text, |t| tokens.push(t));
-        to_sparse_vector(self.bm25.embed_document(&tokens))
+        let mut ids: SmallVec<[u32; 256]> = SmallVec::new();
+        self.tokenizer
+            .tokenize_doc(text, |t| ids.push(bm25::token_id(&t)));
+        to_sparse_vector(self.bm25.embed_document_ids(&mut ids))
     }
 }
 
@@ -258,6 +259,7 @@ fn build_tokens_processor(
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
+    use std::borrow::Cow;
 
     use super::*;
     use crate::data_types::index::{DisabledStemmerParams, NoStemmer};

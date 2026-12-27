@@ -5,10 +5,16 @@
 //! / [`Bm25::embed_document`] to get a [`SparseEmbedding`].
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use murmur3_32::Murmur3;
+
+/// Stack buffer capacity for query token IDs before spilling to the heap.
+const STACK_QUERY_IDS: usize = 64;
+
+/// Stack buffer capacity for document token IDs before spilling to the heap,
+/// matching [`Bm25Params::DEFAULT_AVG_DOC_LEN`].
+const STACK_DOC_IDS: usize = 256;
 
 #[cfg(feature = "basic-tokenizer")]
 pub mod basic_tokenizer;
@@ -120,10 +126,46 @@ impl Bm25 {
             return SparseEmbedding::empty();
         }
 
-        let mut indices: Vec<u32> = tokens.iter().map(|t| token_id(t)).collect();
-        indices.sort_unstable();
-        indices.dedup();
+        if tokens.len() <= STACK_QUERY_IDS {
+            let mut ids = [0u32; STACK_QUERY_IDS];
+            for (slot, token) in ids.iter_mut().zip(tokens) {
+                *slot = token_id(token);
+            }
+            return self.embed_query_ids(&mut ids[..tokens.len()]);
+        }
 
+        let mut ids: Vec<u32> = tokens.iter().map(|t| token_id(t)).collect();
+        self.embed_query_ids(&mut ids)
+    }
+
+    /// Embed pre-hashed query token IDs (as produced by [`token_id`]): each unique
+    /// ID gets weight `1.0` and indices are returned sorted.
+    ///
+    /// Sorts `token_ids` in place so callers can stream tokens from a tokenizer
+    /// without buffering intermediate token strings.
+    pub fn embed_query_ids(&self, token_ids: &mut [u32]) -> SparseEmbedding {
+        if token_ids.is_empty() {
+            return SparseEmbedding::empty();
+        }
+
+        token_ids.sort_unstable();
+        let unique = count_unique_sorted(token_ids);
+        if unique == token_ids.len() {
+            return SparseEmbedding {
+                indices: token_ids.to_vec(),
+                values: vec![1.0; unique],
+            };
+        }
+
+        let mut indices = Vec::with_capacity(unique);
+        let mut prev = token_ids[0];
+        indices.push(prev);
+        for &id in &token_ids[1..] {
+            if id != prev {
+                indices.push(id);
+                prev = id;
+            }
+        }
         let values = vec![1.0; indices.len()];
         SparseEmbedding { indices, values }
     }
@@ -134,31 +176,78 @@ impl Bm25 {
             return SparseEmbedding::empty();
         }
 
-        let tf_map = self.term_frequency(tokens);
-        let (indices, values): (Vec<u32>, Vec<f32>) = tf_map.into_iter().unzip();
-        SparseEmbedding { indices, values }
+        if tokens.len() <= STACK_DOC_IDS {
+            let mut ids = [0u32; STACK_DOC_IDS];
+            for (slot, token) in ids.iter_mut().zip(tokens) {
+                *slot = token_id(token);
+            }
+            return self.embed_document_ids(&mut ids[..tokens.len()]);
+        }
+
+        let mut ids: Vec<u32> = tokens.iter().map(|t| token_id(t)).collect();
+        self.embed_document_ids(&mut ids)
     }
 
-    fn term_frequency(&self, tokens: &[Cow<'_, str>]) -> BTreeMap<u32, f32> {
-        let doc_len = tokens.len() as f64;
-
-        let mut counter: HashMap<&str, u32> = HashMap::new();
-        for token in tokens {
-            *counter.entry(token.as_ref()).or_insert(0) += 1;
+    /// Embed pre-hashed document token IDs (as produced by [`token_id`]): each
+    /// unique ID gets the BM25 term-frequency weight with `token_ids.len()` as
+    /// the document length, and indices are returned sorted.
+    ///
+    /// Sorts `token_ids` in place so callers can stream tokens from a tokenizer
+    /// without buffering intermediate token strings.
+    pub fn embed_document_ids(&self, token_ids: &mut [u32]) -> SparseEmbedding {
+        if token_ids.is_empty() {
+            return SparseEmbedding::empty();
         }
+
+        let doc_len = token_ids.len() as f64;
+        token_ids.sort_unstable();
+        let unique = count_unique_sorted(token_ids);
 
         let Bm25Params { k1, b, avg_doc_len } = self.params;
-
-        let mut tf_map = BTreeMap::new();
-        for (token, count) in &counter {
-            let id = token_id(token);
-            let n = f64::from(*count);
-            let mut tf = n * (k1 + 1.0);
-            tf /= k1.mul_add(1.0 - b + b * doc_len / avg_doc_len, n);
-            tf_map.insert(id, tf as f32);
+        let k1_plus_1 = k1 + 1.0;
+        let len_norm = 1.0 - b + b * doc_len / avg_doc_len;
+        let tf_one = (k1_plus_1 / k1.mul_add(len_norm, 1.0)) as f32;
+        if unique == token_ids.len() {
+            return SparseEmbedding {
+                indices: token_ids.to_vec(),
+                values: vec![tf_one; unique],
+            };
         }
-        tf_map
+
+        let mut indices = Vec::with_capacity(unique);
+        let mut values = Vec::with_capacity(unique);
+
+        let mut i = 0;
+        while i < token_ids.len() {
+            let id = token_ids[i];
+            let start = i;
+            i += 1;
+            while i < token_ids.len() && token_ids[i] == id {
+                i += 1;
+            }
+            let count = i - start;
+            let tf = if count == 1 {
+                tf_one
+            } else {
+                let n = count as f64;
+                ((n * k1_plus_1) / k1.mul_add(len_norm, n)) as f32
+            };
+            indices.push(id);
+            values.push(tf);
+        }
+
+        SparseEmbedding { indices, values }
     }
+}
+
+#[inline]
+fn count_unique_sorted(sorted: &[u32]) -> usize {
+    debug_assert!(!sorted.is_empty());
+    let mut unique = 1;
+    for pair in sorted.windows(2) {
+        unique += usize::from(pair[0] != pair[1]);
+    }
+    unique
 }
 
 /// Stable token → `u32` mapping used by [`Bm25`]. Wire-compatible with qdrant's
@@ -292,6 +381,40 @@ mod tests {
                 Bm25::new(params).is_err(),
                 "expected validation failure for {params:?}",
             );
+        }
+    }
+
+    #[test]
+    fn stack_and_heap_paths_match_ids_and_formula() {
+        let params = Bm25Params {
+            k1: 1.5,
+            b: 0.6,
+            avg_doc_len: 128.0,
+        };
+        let bm = Bm25::new(params).unwrap();
+
+        for len in [1, 63, 64, 65, 255, 256, 257, 400] {
+            let unique_owned: Vec<String> = (0..len).map(|i| format!("u{i}")).collect();
+            let unique: Vec<Cow<'_, str>> = unique_owned
+                .iter()
+                .map(|s| Cow::Borrowed(s.as_str()))
+                .collect();
+            let dup_owned: Vec<String> = (0..len).map(|i| format!("t{}", i % 17)).collect();
+            let dup: Vec<Cow<'_, str>> = dup_owned
+                .iter()
+                .map(|s| Cow::Borrowed(s.as_str()))
+                .collect();
+
+            for tokens in [&unique, &dup] {
+                let mut q_ids: Vec<u32> = tokens.iter().map(|t| token_id(t)).collect();
+                assert_eq!(bm.embed_query(tokens), bm.embed_query_ids(&mut q_ids));
+
+                let mut d_ids: Vec<u32> = tokens.iter().map(|t| token_id(t)).collect();
+                let emb = bm.embed_document(tokens);
+                assert_eq!(emb, bm.embed_document_ids(&mut d_ids));
+                assert!(emb.indices.windows(2).all(|w| w[0] < w[1]));
+                assert_eq!(emb.indices.len(), emb.values.len());
+            }
         }
     }
 }
